@@ -1,0 +1,151 @@
+-- Task 5: Query Optimization
+-- For each scenario: two implementations + rationale.
+-- Dialect: SQLite (works with your JSON-in-TEXT approach)
+-- Tables assumed:
+--   CANDIDATE_AC_DOCS_MASTER(url, sources, metadata, first_seen_at, last_seen_at, ...)
+--   CANDIDATE_AC_DOCUMENT_CONTENT(url, content_hash, content_bytes, last_success_at, status_code, error, ...)
+
+------------------------------------------------------------
+-- Scenario 1: Documents modified within 7-day rolling window
+------------------------------------------------------------
+
+-- COST-EFFICIENT APPROACH
+-- Rationale: Scan only DOCS_MASTER and only parse lastmod once; avoid joins and avoid expanding JSON arrays.
+--            Cheapest compute: just filter on lastmod date and aggregate.
+WITH docs AS (
+  SELECT
+    date(json_extract(metadata, '$.lastmod')) AS lastmod_date
+  FROM CANDIDATE_AC_DOCS_MASTER
+  WHERE json_extract(metadata, '$.lastmod') IS NOT NULL
+)
+SELECT
+  lastmod_date AS day,
+  COUNT(*) AS documents_modified
+FROM docs
+WHERE lastmod_date >= date('now', '-7 days')
+GROUP BY lastmod_date
+ORDER BY day ASC;
+
+-- TIME-EFFICIENT APPROACH
+-- Rationale: If this query runs often, precompute/maintain a helper column or table for lastmod_date
+--            (e.g., DOCS_MASTER.lastmod_date) and index it. Then the query becomes an indexed range scan.
+--            Below shows the query assuming a precomputed column exists.
+--            (In SQLite you’d add: ALTER TABLE ... ADD COLUMN lastmod_date TEXT; backfill; index it.)
+SELECT
+  lastmod_date AS day,
+  COUNT(*) AS documents_modified
+FROM CANDIDATE_AC_DOCS_MASTER
+WHERE lastmod_date >= date('now', '-7 days')
+GROUP BY lastmod_date
+ORDER BY day ASC;
+
+
+----------------------------------------------------------------------
+-- Scenario 2: Unique URL count per source with mean content length
+----------------------------------------------------------------------
+
+-- COST-EFFICIENT APPROACH
+-- Rationale: Avoid exploding JSON arrays (json_each) unless necessary.
+--            If most docs have only one source ("sitemap"), you can treat sources as a single value
+--            stored in metadata or a scalar column and group by that. Cheapest when sources are 1:1.
+--            Below assumes you store a scalar source in metadata: $.primary_source
+WITH base AS (
+  SELECT
+    url,
+    json_extract(metadata, '$.primary_source') AS source
+  FROM CANDIDATE_AC_DOCS_MASTER
+  WHERE json_extract(metadata, '$.primary_source') IS NOT NULL
+)
+SELECT
+  b.source,
+  COUNT(DISTINCT b.url) AS unique_url_count,
+  ROUND(AVG(c.content_bytes), 2) AS mean_content_bytes
+FROM base b
+LEFT JOIN CANDIDATE_AC_DOCUMENT_CONTENT c
+  ON c.url = b.url
+GROUP BY b.source
+ORDER BY unique_url_count DESC, b.source ASC;
+
+-- TIME-EFFICIENT APPROACH
+-- Rationale: Fully correct for multi-source URLs by expanding the JSON array and joining once.
+--            For speed, precompute a normalized mapping table (url, source) and index (source, url).
+--            The query below is the “correct” expanded approach without a precomputed mapping table.
+WITH src AS (
+  SELECT
+    m.url,
+    json_each.value AS source
+  FROM CANDIDATE_AC_DOCS_MASTER m,
+       json_each(m.sources)
+),
+joined AS (
+  SELECT
+    src.source,
+    src.url,
+    c.content_bytes
+  FROM src
+  LEFT JOIN CANDIDATE_AC_DOCUMENT_CONTENT c
+    ON c.url = src.url
+)
+SELECT
+  source,
+  COUNT(DISTINCT url) AS unique_url_count,
+  ROUND(AVG(content_bytes), 2) AS mean_content_bytes
+FROM joined
+GROUP BY source
+ORDER BY unique_url_count DESC, source ASC;
+
+
+----------------------------------------------------------------------
+-- Scenario 3: Content deduplication detection (identical hashes, distinct URLs)
+----------------------------------------------------------------------
+
+-- COST-EFFICIENT APPROACH
+-- Rationale: Only scan the content table and group by content_hash.
+--            No joins, no URL parsing. Cheapest way to detect duplicates.
+WITH ok AS (
+  SELECT url, content_hash
+  FROM CANDIDATE_AC_DOCUMENT_CONTENT
+  WHERE content_hash IS NOT NULL
+)
+SELECT
+  content_hash,
+  COUNT(DISTINCT url) AS url_count
+FROM ok
+GROUP BY content_hash
+HAVING COUNT(DISTINCT url) > 1
+ORDER BY url_count DESC, content_hash ASC
+LIMIT 100;
+
+-- TIME-EFFICIENT APPROACH
+-- Rationale: Same result but also returns sample URLs for quick investigation,
+--            computed in one query so analysts don’t run follow-up queries.
+--            Faster for human debugging / fewer round-trips (latency), slightly more compute.
+WITH ok AS (
+  SELECT url, content_hash
+  FROM CANDIDATE_AC_DOCUMENT_CONTENT
+  WHERE content_hash IS NOT NULL
+),
+groups AS (
+  SELECT
+    content_hash,
+    COUNT(DISTINCT url) AS url_count
+  FROM ok
+  GROUP BY content_hash
+  HAVING COUNT(DISTINCT url) > 1
+)
+SELECT
+  g.content_hash,
+  g.url_count,
+  (
+    SELECT group_concat(url, ' | ')
+    FROM (
+      SELECT url
+      FROM ok o
+      WHERE o.content_hash = g.content_hash
+      ORDER BY url ASC
+      LIMIT 5
+    )
+  ) AS sample_urls
+FROM groups g
+ORDER BY g.url_count DESC, g.content_hash ASC
+LIMIT 100;
